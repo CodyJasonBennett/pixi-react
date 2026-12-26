@@ -1,4 +1,7 @@
 import React from 'react';
 
-/** Whether this is React 19.2 or later. Bundlers may reject a named import of `Activity` where it's missing. */
+/**
+ * Whether this Pixi React host can use Activity with the installed React version.
+ * Activity hides the scene and disconnects its effects without unmounting the application.
+ */
 export const supportsActivity = 'Activity' in React;

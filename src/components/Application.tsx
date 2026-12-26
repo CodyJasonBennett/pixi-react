@@ -1,7 +1,7 @@
 import { FiberProvider } from 'its-fine';
 import {
-    type ExtensionFormat,
     type Application as PixiApplication,
+    type ExtensionFormat,
     extensions as PixiExtensions,
     TextStyle,
 } from 'pixi.js';
@@ -16,14 +16,12 @@ import {
 } from 'react';
 import { createRoot } from '../core/createRoot';
 import { roots } from '../core/roots';
-import { processUnmountQueue } from '../helpers/processUnmountQueue';
-import { queueForUnmount } from '../helpers/queueForUnmount';
 import { supportsActivity } from '../helpers/supportsActivity';
-import { unqueueForUnmount } from '../helpers/unqueueForUnmount';
 import { useBridge } from '../hooks/useBridge';
 import { useIsomorphicLayoutEffect } from '../hooks/useIsomorphicLayoutEffect';
 import { type ApplicationProps } from '../typedefs/ApplicationProps';
 import { type ApplicationRef } from '../typedefs/ApplicationRef';
+import { type Root } from '../typedefs/Root';
 
 const originalDefaultTextStyle = { ...TextStyle.defaultTextStyle };
 
@@ -48,8 +46,8 @@ const ApplicationImplementation = forwardRef<ApplicationRef, ApplicationProps>(f
 
     const applicationRef: RefObject<PixiApplication | null> = useRef(null);
     const canvasRef = useRef<HTMLCanvasElement>(null);
-    // The canvas we have a root for. Unlike `canvasRef`, it's still set while Activity hides this component.
-    const rootCanvasRef = useRef<HTMLCanvasElement | null>(null);
+    // The canvas ref detaches while Activity hides the tree, but the mounted Pixi root stays.
+    const rootRef = useRef<Root | null>(null);
     // Set while our passive effect is active: Activity cleans it up when hiding, Suspense doesn't.
     const hasPassiveEffectRef = useRef(false);
     const isRemovedRef = useRef(false);
@@ -68,14 +66,10 @@ const ApplicationImplementation = forwardRef<ApplicationRef, ApplicationProps>(f
 
     const releaseRoot = useCallback(() =>
     {
-        const canvasElement = rootCanvasRef.current;
+        const root = rootRef.current;
 
-        rootCanvasRef.current = null;
-
-        if (canvasElement)
-        {
-            queueForUnmount(canvasElement);
-        }
+        rootRef.current = null;
+        root?.internalState.unmount();
     }, []);
 
     // Neither Activity nor StrictMode cleans up insertion effects, so this only runs on removal, even while hidden.
@@ -120,8 +114,6 @@ const ApplicationImplementation = forwardRef<ApplicationRef, ApplicationProps>(f
 
     const handleInit = useCallback((application: PixiApplication) =>
     {
-        processUnmountQueue();
-
         applicationRef.current = application;
         updateResizeTo();
         onInit?.(application);
@@ -169,14 +161,26 @@ const ApplicationImplementation = forwardRef<ApplicationRef, ApplicationProps>(f
 
             if (!root)
             {
+                // React owns the canvas element and removes it with this component.
+                let rendererOptions = rendererDestroyOptions;
+
+                if (rendererOptions === true)
+                {
+                    rendererOptions = { removeView: false, releaseGlobalResources: true };
+                }
+                else if (rendererOptions && typeof rendererOptions === 'object')
+                {
+                    rendererOptions = { ...rendererOptions, removeView: false };
+                }
+
                 root = createRoot(canvasElement, {
                     destroyOptions,
                     onInit: handleInit,
-                    rendererDestroyOptions,
+                    rendererDestroyOptions: rendererOptions,
                 });
             }
 
-            rootCanvasRef.current = canvasElement;
+            rootRef.current = root;
 
             // @ts-expect-error The value of `children` is fine, but `PixiReactChildNode` doesn't strictly adhere to the `ReactNode` structure.
             root.render((<Bridge>{children}</Bridge>), applicationProps);
@@ -221,7 +225,6 @@ const ApplicationImplementation = forwardRef<ApplicationRef, ApplicationProps>(f
 
         if (canvasElement)
         {
-            unqueueForUnmount(canvasElement);
             hasPassiveEffectRef.current = true;
 
             return () =>

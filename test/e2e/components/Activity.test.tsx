@@ -86,12 +86,15 @@ describe.skipIf(!Activity)('Activity', () =>
                 </Activity>
             );
 
-            const { rerender } = await act(async () => render(scene('visible')));
+            const { rerender, unmount } = await act(async () => render(scene('visible')));
 
             await expect.poll(() => onTick.mock.calls.length).toBeGreaterThan(0);
 
             const app: PixiApplication = onInit.mock.lastCall![0];
             const square = app.stage.getChildByLabel('square')!;
+            const canvas = app.canvas;
+            const renderer = app.renderer;
+            const destroy = vi.spyOn(app, 'destroy');
 
             expect(drawnColor(app)).toBe(RED);
 
@@ -104,6 +107,9 @@ describe.skipIf(!Activity)('Activity', () =>
             expect(onTick.mock.calls.length).toBe(ticks);
             expect(ref.current === null).toBe(true);
             expect(roots.size).toBe(1);
+            expect(app.renderer).toBe(renderer);
+            expect(app.canvas).toBe(canvas);
+            expect(destroy).not.toHaveBeenCalled();
             expect(drawnColor(app)).toBe(BLACK);
 
             await act(async () => rerender(scene('visible')));
@@ -111,9 +117,15 @@ describe.skipIf(!Activity)('Activity', () =>
 
             expect(onInit).toHaveBeenCalledTimes(1);
             expect(ref.current === square).toBe(true);
-            expect(document.querySelector('canvas') === app.canvas).toBe(true);
+            expect(document.querySelector('canvas')).toBe(canvas);
+            expect(app.renderer).toBe(renderer);
             expect(drawnColor(app)).toBe(RED);
             await expect.poll(() => onTick.mock.calls.length).toBeGreaterThan(ticks);
+
+            await act(async () => unmount());
+            await expect.poll(() => roots.size).toBe(0);
+            expect(destroy).toHaveBeenCalledTimes(1);
+            expect(canvas.isConnected).toBe(false);
         });
 
         it('applies changes made while hidden', async () =>
@@ -206,22 +218,34 @@ describe.skipIf(!Activity)('Activity', () =>
                 <Activity mode={mode}><pixiGraphics label="square" draw={drawSquare} /></Activity>
             </Application>
         );
-        const { rerender } = await act(async () => render(scene('visible')));
+        const { rerender, unmount } = await act(async () => render(scene('visible')));
 
         await expect.poll(() => onInit.mock.calls.length).toBe(1);
 
         const app: PixiApplication = onInit.mock.lastCall![0];
+        const canvas = app.canvas;
+        const renderer = app.renderer;
+        const destroy = vi.spyOn(app, 'destroy');
 
         await expect.poll(() => drawnColor(app)).toBe(RED);
         await act(async () => rerender(scene('hidden')));
         await expect.poll(() => drawnColor(app)).toBe(BLACK);
         await act(async () => rerender(scene('visible')));
         await expect.poll(() => drawnColor(app)).toBe(RED);
+        expect(app.renderer).toBe(renderer);
+        expect(app.canvas).toBe(canvas);
+        expect(onInit).toHaveBeenCalledTimes(1);
+        expect(destroy).not.toHaveBeenCalled();
+
+        await act(async () => unmount());
+        await expect.poll(() => roots.size).toBe(0);
+        expect(destroy).toHaveBeenCalledTimes(1);
     });
 
     it('works in a root made with `createRoot`', async () =>
     {
-        const canvas = document.createElement('canvas');
+        const canvas = document.body.appendChild(document.createElement('canvas'));
+        const otherCanvas = document.createElement('canvas');
         const root = createRoot(canvas);
         let receivedApp: PixiApplication | undefined;
 
@@ -233,7 +257,14 @@ describe.skipIf(!Activity)('Activity', () =>
         };
 
         const scene = (mode: Mode) => <Activity mode={mode}><Test /></Activity>;
-        const app: PixiApplication = await act(() => root.render(scene('visible'), { width: 20, height: 20 }));
+        const app: PixiApplication = await act(() => root.render(scene('visible'), {
+            width: 20,
+            height: 20,
+            canvas: otherCanvas,
+            view: otherCanvas,
+        }));
+
+        expect(app.canvas).toBe(canvas);
 
         await expect.poll(() => drawnColor(app)).toBe(RED);
         expect(receivedApp === app).toBe(true);
@@ -242,9 +273,10 @@ describe.skipIf(!Activity)('Activity', () =>
         await act(() => root.render(scene('visible'), {}));
         await expect.poll(() => drawnColor(app)).toBe(RED);
 
-        await act(() => root.render(null, {}));
-        app.destroy();
-        roots.delete(canvas);
+        await act(async () => root.internalState.unmount());
+        await expect.poll(() => roots.size).toBe(0);
+        expect(canvas.isConnected).toBe(true);
+        canvas.remove();
     });
 });
 

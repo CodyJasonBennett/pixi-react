@@ -13,6 +13,7 @@ import {
     vi,
 } from 'vitest';
 import { Application } from '../../../src/components/Application';
+import { createRoot } from '../../../src/core/createRoot';
 import { roots } from '../../../src/core/roots';
 import { useApplication } from '../../../src/hooks/useApplication';
 import { type ApplicationRef } from '../../../src/typedefs/ApplicationRef';
@@ -141,9 +142,8 @@ describe('Application', () =>
 
             unmount();
 
-            expect(roots.size).toEqual(0);
-
-            await expect.poll(() => isAppMounted(testApp)).toBeFalsy();
+            await expect.poll(() => roots.size).toBe(0);
+            expect(isAppMounted(testApp)).toBe(false);
         });
 
         it('unmounts with destroyOptions', async () =>
@@ -196,89 +196,208 @@ describe('Application', () =>
 
             unmount();
 
-            expect(roots.size).toEqual(0);
-
-            await expect.poll(() => isAppMounted(testApp)).toBeFalsy();
+            await expect.poll(() => roots.size).toBe(0);
+            expect(isAppMounted(testApp)).toBe(false);
 
             expect(destroySpy).toHaveBeenCalledTimes(1);
             expect(destroySpy).toHaveBeenCalledWith(undefined, destroyOptions);
         });
 
-        it('unmounts with rendererDestroyOptions', async () =>
-        {
-            let testApp = null as any as PixiApplication;
-            let testAppIsInitialised = false;
-
-            const rendererDestroyOptions: RendererDestroyOptions = { removeView: true };
-
-            const TestChildComponent = () =>
+        it.each([
+            { given: { removeView: true, releaseGlobalResources: false }, forwarded: { removeView: false, releaseGlobalResources: false } },
+            { given: true, forwarded: { removeView: false, releaseGlobalResources: true } },
+        ] satisfies { given: RendererDestroyOptions; forwarded: RendererDestroyOptions }[])(
+            'preserves resource destruction options for a React-owned canvas ($given)',
+            async ({ given, forwarded }) =>
             {
-                const {
-                    app,
-                    isInitialised,
-                } = useApplication();
+                let testApp = null as any as PixiApplication;
+                let testAppIsInitialised = false;
 
-                useEffect(() =>
+                const TestChildComponent = () =>
                 {
-                    testApp = app;
-                    testAppIsInitialised = isInitialised;
+                    const {
+                        app,
+                        isInitialised,
+                    } = useApplication();
 
-                    return () =>
+                    useEffect(() =>
                     {
                         testApp = app;
                         testAppIsInitialised = isInitialised;
-                    };
-                }, [
-                    app,
-                    isInitialised,
-                ]);
 
-                return null;
-            };
+                        return () =>
+                        {
+                            testApp = app;
+                            testAppIsInitialised = isInitialised;
+                        };
+                    }, [
+                        app,
+                        isInitialised,
+                    ]);
 
-            const TestComponent = () => (
-                <Application rendererDestroyOptions={rendererDestroyOptions}>
-                    <TestChildComponent />
-                </Application>
-            );
+                    return null;
+                };
 
-            expect(roots.size).toEqual(0);
+                const TestComponent = () => (
+                    <Application rendererDestroyOptions={given}>
+                        <TestChildComponent />
+                    </Application>
+                );
 
-            const { unmount } = await act(() => render(<TestComponent />));
+                expect(roots.size).toEqual(0);
 
-            expect(roots.size).toEqual(1);
+                const { unmount } = await act(() => render(<TestComponent />));
 
-            await expect.poll(() => testAppIsInitialised).toEqual(true);
+                expect(roots.size).toEqual(1);
 
-            const destroySpy = vi.spyOn(testApp, 'destroy');
+                await expect.poll(() => testAppIsInitialised).toEqual(true);
 
-            unmount();
+                const destroySpy = vi.spyOn(testApp, 'destroy');
 
-            expect(roots.size).toEqual(0);
+                unmount();
 
-            await expect.poll(() => isAppMounted(testApp)).toBeFalsy();
+                await expect.poll(() => roots.size).toBe(0);
+                expect(isAppMounted(testApp)).toBe(false);
 
-            expect(destroySpy).toHaveBeenCalledTimes(1);
-            expect(destroySpy).toHaveBeenCalledWith(rendererDestroyOptions, undefined);
-        });
+                expect(destroySpy).toHaveBeenCalledTimes(1);
+                expect(destroySpy).toHaveBeenCalledWith(forwarded, undefined);
+            });
 
-        it('unmounts during init', async () =>
+        it('unmounts during init without committing the scene', async () =>
         {
             const onInit = vi.fn();
+            const committed = vi.fn();
+            const init = PixiApplication.prototype.init;
+            const { promise, resolve } = Promise.withResolvers<void>();
+            const initialized = Promise.withResolvers<void>();
+            const initSpy = vi.spyOn(PixiApplication.prototype, 'init').mockImplementation(async function gatedInit(
+                this: PixiApplication,
+                ...args: Parameters<PixiApplication['init']>
+            )
+            {
+                await promise;
+                await init.apply(this, args);
+                initialized.resolve();
+            });
+            const destroy = vi.spyOn(PixiApplication.prototype, 'destroy');
 
-            expect(roots.size).toEqual(0);
+            function Scene()
+            {
+                useEffect(committed, []);
 
-            const { unmount } = await act(() => render(<Application onInit={onInit} />));
+                return null;
+            }
 
-            expect(roots.size).toEqual(1);
-            expect(onInit).not.toHaveBeenCalled();
+            try
+            {
+                const { unmount } = await act(async () => render(<Application onInit={onInit}><Scene /></Application>));
 
-            unmount();
+                expect(roots.size).toBe(1);
+                expect(onInit).not.toHaveBeenCalled();
 
-            await expect.poll(() => onInit.mock.calls.length).toEqual(1);
-            await expect.poll(() => isAppMounted(onInit.mock.lastCall![0])).toBeFalsy();
+                await act(async () =>
+                {
+                    unmount();
+                    resolve();
+                    await initialized.promise;
+                });
 
-            expect(roots.size).toEqual(0);
+                await expect.poll(() => roots.size).toBe(0);
+                expect(onInit).not.toHaveBeenCalled();
+                expect(destroy).toHaveBeenCalledTimes(1);
+                expect(committed).not.toHaveBeenCalled();
+                expect(isAppMounted(destroy.mock.contexts[0] as PixiApplication)).toBe(false);
+            }
+            finally
+            {
+                resolve();
+                destroy.mockRestore();
+                initSpy.mockRestore();
+            }
+        });
+
+        it('commits only the last render submitted during init', async () =>
+        {
+            const appInit = PixiApplication.prototype.init;
+            const { promise, resolve } = Promise.withResolvers<void>();
+            const init = vi.spyOn(PixiApplication.prototype, 'init').mockImplementation(async function gatedInit(
+                this: PixiApplication,
+                ...args: Parameters<PixiApplication['init']>
+            )
+            {
+                await promise;
+                await appInit.apply(this, args);
+            });
+            const target = document.createElement('div');
+            const unrelated = target.appendChild(document.createElement('span'));
+            const root = createRoot(target);
+            const committed = vi.fn();
+
+            function Scene({ label }: { label: string })
+            {
+                useEffect(() => { committed(label); }, [label]);
+
+                return null;
+            }
+
+            try
+            {
+                const first = root.render(<Scene label="first" />, {});
+                const last = root.render(<Scene label="last" />, {});
+
+                expect(committed).not.toHaveBeenCalled();
+                resolve();
+                await act(async () => Promise.all([first, last]));
+                await expect.poll(() => committed.mock.calls).toEqual([['last']]);
+                expect(init).toHaveBeenCalledTimes(1);
+            }
+            finally
+            {
+                resolve();
+                await act(async () => root.internalState.unmount());
+                init.mockRestore();
+            }
+
+            await expect.poll(() => roots.size).toBe(0);
+            expect(Array.from(target.children)).toEqual([unrelated]);
+        });
+
+        it('keeps the renderer and ticker alive during scene passive cleanup', async () =>
+        {
+            const root = createRoot(document.createElement('canvas'));
+            const ready = vi.fn();
+            const cleanup = vi.fn();
+
+            function Scene()
+            {
+                const { app } = useApplication();
+
+                useEffect(() =>
+                {
+                    ready();
+
+                    return () => cleanup(!!app.renderer, !!app.stage, !!app.ticker);
+                }, [app]);
+
+                return null;
+            }
+
+            const app = await act(() => root.render(<Scene />));
+            const destroy = vi.spyOn(app, 'destroy');
+
+            try
+            {
+                await expect.poll(() => ready.mock.calls.length).toBe(1);
+                await act(async () => root.internalState.unmount());
+
+                await expect.poll(() => cleanup.mock.calls).toEqual([[true, true, true]]);
+                await expect.poll(() => roots.size).toBe(0);
+                expect(destroy).toHaveBeenCalledTimes(1);
+            }
+            finally
+            {
+                destroy.mockRestore();
+            }
         });
 
         it('keeps the application until effects around it are cleaned up', async () =>
